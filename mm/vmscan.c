@@ -4922,6 +4922,8 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	return nr_to_scan < 0;
 }
 
+static void memcg_thrash_evaluate(struct mem_cgroup *memcg);
+
 static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 {
 	bool success;
@@ -4929,6 +4931,16 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	unsigned long reclaimed = sc->nr_reclaimed;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+
+	/*
+	 * UA killer: with MGLRU enabled, global reclaim takes
+	 * lru_gen_shrink_node() -> shrink_many() -> here and never reaches
+	 * shrink_node_memcgs(), so sample this memcg here as well (the 1 s
+	 * rate limit in mem_cgroup_thrash_add() dedups the two call sites).
+	 * Called with a reference on memcg and outside rcu_read_lock().
+	 */
+	if (default_curr_num > 0)
+		memcg_thrash_evaluate(memcg);
 
 	/* lru_gen_age_node() called mem_cgroup_calculate_protection() */
 	if (mem_cgroup_below_min(NULL, memcg))
