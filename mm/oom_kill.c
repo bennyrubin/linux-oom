@@ -31,6 +31,7 @@
 #include <linux/syscalls.h>
 #include <linux/timex.h>
 #include <linux/jiffies.h>
+#include <linux/delay.h>
 #include <linux/cpuset.h>
 #include <linux/export.h>
 #include <linux/notifier.h>
@@ -626,16 +627,28 @@ out_unlock:
  * Reap an LC reserve OOM victim's address space from the lc_oom thread right
  * after the kill, so its memory comes back without waiting for the victim to
  * be scheduled (or for the OOM reaper's OOM_REAPER_DELAY). It unmaps the way
- * the victim's own exit_mmap() does, so it frees at the same rate: one
- * full-mm gather over the whole address space (tlb_gather_mmu_fullmm(): x86
- * still flushes every CPU that ran the mm before freeing a page), a gather
- * that starts small (below), no voluntary yields (as the boosted victim). The victim is killed and this
- * thread holds mmap_lock for writing, so the victim's exit_mmap() waits and
- * then frees only what is skipped here: page tables, hugetlb, PFN and shared
- * file mappings (as __oom_reap_task_mm() skips them). Waits for the lock: a
- * victim holding it drops it when its syscall ends. Out of line for the
- * killpath trace.
+ * the victim's own exit_mmap() does, so it frees at the same rate: one gather
+ * over the whole address space, a gather that starts small (below), no
+ * voluntary yields (as the boosted victim). On x86 that gather is a full-mm
+ * one, as exit_mmap()'s: the victim's threads may still run, but x86's
+ * tlb_flush() flushes every CPU that ran the mm before a page is freed, and
+ * the A/D bits a full-mm clear can lose do not matter for pages being freed.
+ * Elsewhere a full-mm gather may skip that flush (arm64 does when no page
+ * table is freed), so it is a ranged gather there.
+ *
+ * The victim is killed and this thread holds mmap_lock for writing, so the
+ * victim's exit_mmap() waits and then frees only what is skipped here: page
+ * tables, hugetlb, PFN and shared file mappings (as __oom_reap_task_mm()
+ * skips them), and any range whose mmu notifier would block (non-blocking
+ * invalidation, as the OOM reaper). The lock is tried first; if a victim
+ * thread holds it (it drops it when its syscall ends) the victim is boosted
+ * at once (@args->oc), so a holder starved on a busy CPU can run, and the
+ * lock is tried again for up to LC_REAP_LOCK_WAIT_MS. If it is still held
+ * (for instance by another task reading the victim's memory while it
+ * allocates) the reap is skipped and the victim's exit_mmap() or the OOM
+ * reaper frees the memory. Out of line for the killpath trace.
  */
+#define LC_REAP_LOCK_WAIT_MS	10
 noinline void lc_oom_reap_victim_mm(struct mm_struct *mm,
 				    struct lc_reap_args *args)
 {
@@ -644,7 +657,20 @@ noinline void lc_oom_reap_victim_mm(struct mm_struct *mm,
 	struct mmu_gather tlb;
 	VMA_ITERATOR(vmi, mm, 0);
 
-	mmap_write_lock(mm);
+	if (!mmap_write_trylock(mm)) {
+		unsigned long deadline = jiffies +
+			msecs_to_jiffies(LC_REAP_LOCK_WAIT_MS);
+
+		if (args->oc)
+			oom_boost_deferred_victim(args->oc);
+		while (!mmap_write_trylock(mm)) {
+			if (time_after(jiffies, deadline)) {
+				args->lock_skipped = true;
+				return;
+			}
+			usleep_range(50, 100);
+		}
+	}
 	/*
 	 * Serializes against exit_mmap(), as in oom_reap_task_mm(). Leave
 	 * MMF_OOM_SKIP to exit_mmap() (as process_mrelease() does): the reap
@@ -654,7 +680,10 @@ noinline void lc_oom_reap_victim_mm(struct mm_struct *mm,
 		goto out;
 	set_bit(MMF_UNSTABLE, &mm->flags);
 
-	tlb_gather_mmu_fullmm(&tlb, mm);
+	if (IS_ENABLED(CONFIG_X86))
+		tlb_gather_mmu_fullmm(&tlb, mm);
+	else
+		tlb_gather_mmu(&tlb, mm);
 	tlb.oom_teardown_noresched = 1;
 	if (!max || max > MAX_GATHER_BATCH_COUNT)
 		max = MAX_GATHER_BATCH_COUNT;
@@ -684,7 +713,8 @@ noinline void lc_oom_reap_victim_mm(struct mm_struct *mm,
 			continue;
 		mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, mm,
 					vma->vm_start, vma->vm_end);
-		mmu_notifier_invalidate_range_start(&range);
+		if (mmu_notifier_invalidate_range_start_nonblock(&range))
+			continue;	/* left to exit_mmap() */
 		unmap_page_range(&tlb, vma, range.start, range.end, NULL);
 		mmu_notifier_invalidate_range_end(&range);
 	}

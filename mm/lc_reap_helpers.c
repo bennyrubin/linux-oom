@@ -17,7 +17,7 @@
  * off a shared cursor (lc_reap_claim()): from the cursor (or the next
  * reapable VMA's start) to the next LC_REAP_CHUNK boundary, so chunk ends are
  * PMD aligned: no two threads share a page table and no chunk splits a huge
- * PMD. lc_oom zaps its chunks into its fullmm gather (slow start, no yields,
+ * PMD. lc_oom zaps its chunks into its own gather (slow start, no yields,
  * as before); at each of its gather flushes and chunk ends (lc_reap_tick())
  * once its slow start is over, it reads the LC free list and wakes one more
  * helper if the level is below the threshold and no higher than at its
@@ -29,17 +29,28 @@
  * since its previous tick (lc_high_order_alloc_fails) and
  * vm.lc_reap_helper_settle_ms (default 20) have passed since the reap began
  * (first helper) or since the last helper took its first chunk. A helper zaps its
- * chunks into a ranged gather of its own (full-size batches; its TLB flushes
- * cover its own ranges) under a notifier range per chunk piece, as lc_oom.
+ * chunks into a ranged gather of its own (full-size batches) under a
+ * non-blocking notifier range per chunk piece, as lc_oom (a range whose
+ * notifier would block is left to exit_mmap()). While lc_oom's gather is
+ * pending a helper's tlb_finish_mmu() sees a nested flush and flushes the
+ * whole mm (mmu_gather.c), not only its own ranges.
  * Helpers take no mm lock: lc_oom holds mmap_lock for writing until every
- * helper is done, so the VMAs and page tables cannot change, and helpers walk
- * the maple tree under RCU only. Helpers free through their CPU's per-CPU
+ * helper is done, so no VMA is added, removed or changed and no PGD, P4D or
+ * PUD level table is freed (those are freed only under the write lock);
+ * helpers walk the maple tree under RCU only. The victim's threads can
+ * still fault under per-VMA locks, and lower level tables can still change
+ * (PT_RECLAIM, khugepaged's retract for file VMAs); zap_pte_range() and
+ * zap_pmd_range() handle those as for any concurrent unmap, and a page
+ * faulted in meanwhile is freed by exit_mmap(). Helpers free through their CPU's per-CPU
  * lists (not lc_oom's buddy bypass) and drain them, the LRU and mlock batches
  * at the end. When lc_oom's claim finds the cursor exhausted, no helper can
  * join any more; lc_oom frees its own gathered pages, waits until every
  * helper that joined is done, then finishes its gather and unlocks.
  *
- * A helper cannot move off its CPU, and lc_oom waits for it holding the
+ * A helper is bound to its CPU (it runs elsewhere only if that CPU went
+ * offline since the thread was created: such a helper is not woken, but a
+ * CPU that goes offline between that check and the wake leaves one helper
+ * running unbound for that reap). lc_oom waits for its helpers holding the
  * victim's mmap_lock: keep RT tasks above lc_oom's priority off the helper
  * CPUs, or such a task stalls the reap's end (and the victim's exit_mmap()).
  */
@@ -129,8 +140,10 @@ static bool lc_reap_vma_ok(struct vm_area_struct *vma)
  * The first address in [addr, end) whose PUD entry is populated, or @end: an
  * empty PGD, P4D or PUD entry has nothing to unmap, so a sparse VMA costs one
  * claim per populated GiB, not one per 32 MiB (unmap_page_range() skips the
- * same entries in the per-VMA reap). No page table is freed while lc_oom
- * holds mmap_lock for writing; one populated meanwhile has no page in it.
+ * same entries in the per-VMA reap). Only PGD, P4D and PUD entries are read,
+ * and those tables are freed only under mmap_lock for writing, which lc_oom
+ * holds; an entry populated meanwhile by a victim thread's fault is either
+ * zapped by the claim that covers it or freed by exit_mmap().
  */
 static unsigned long lc_reap_skip_empty(struct mm_struct *mm,
 					unsigned long addr, unsigned long end)
@@ -240,9 +253,11 @@ static void lc_reap_zap_chunk(struct mmu_gather *tlb, struct mm_struct *mm,
 			mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, mm,
 						max(addr, vma->vm_start),
 						min(end, vma->vm_end));
-			mmu_notifier_invalidate_range_start(&range);
-			unmap_page_range(tlb, vma, range.start, range.end, NULL);
-			mmu_notifier_invalidate_range_end(&range);
+			/* A notifier that would block: left to exit_mmap(). */
+			if (!mmu_notifier_invalidate_range_start_nonblock(&range)) {
+				unmap_page_range(tlb, vma, range.start, range.end, NULL);
+				mmu_notifier_invalidate_range_end(&range);
+			}
 		}
 		addr = vma->vm_end;
 	}

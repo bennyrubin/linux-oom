@@ -5858,12 +5858,13 @@ static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 			.zone = page_zone(page),
 			.gfp_mask = gfp_mask,
 			.highest_zoneidx = ac->highest_zoneidx,
+			.oc = &oc,
 		};
 
 		lc_oom_reap_victim_mm(oc.inflight_mm, &reap);
-		oom_alloc_trace_if(true, "event=lc_reserve_oom_reap_done pid=%d tgid=%d helpers=%u bytes=%lu\n",
+		oom_alloc_trace_if(true, "event=lc_reserve_oom_reap_done pid=%d tgid=%d helpers=%u bytes=%lu lock_skipped=%d\n",
 				   current->pid, current->tgid, reap.helpers,
-				   reap.bytes);
+				   reap.bytes, reap.lock_skipped);
 	}
 
 	/*

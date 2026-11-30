@@ -82,12 +82,15 @@ extern int sysctl_lc_oom_kill_defer;
  * the LC allocation whose zone's free list level decides whether helpers
  * join (mm/lc_reap_helpers.c). Out: what the reap did, for its trace.
  */
+struct oom_control;
 struct lc_reap_args {
 	struct zone *zone;
 	gfp_t gfp_mask;
 	enum zone_type highest_zoneidx;
+	struct oom_control *oc;		/* the kill: its victim is boosted if the lock is held */
 	unsigned int helpers;		/* out: helpers that took a chunk */
 	unsigned long bytes;		/* out: bytes lc_oom itself unmapped */
+	bool lock_skipped;		/* out: mmap_lock stayed held, no reap */
 };
 void lc_oom_reap_victim_mm(struct mm_struct *mm, struct lc_reap_args *args);
 
