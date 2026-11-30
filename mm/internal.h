@@ -65,6 +65,8 @@ static inline bool oom_alloc_trace_current_lc(void)
 #define LC_VICTIM_FASTFREE_SLOWSTART	2
 extern int sysctl_lc_victim_fastfree;
 extern int sysctl_lc_victim_gather_batches;
+/* vm.lc_anon_skip_lru (default off): no LRU for new anonymous folios while there is no swap (mm/swap.c). */
+extern int sysctl_lc_anon_skip_lru;
 /*
  * Work moved off the killer's path (lc_oom, or a BE's own slow path) onto
  * the victim's own exit:
