@@ -75,6 +75,9 @@ extern int sysctl_lc_victim_gather_batches;
 #define LC_OOM_KILL_DEFER_MEMCG_EVENT	2
 extern int sysctl_lc_oom_kill_defer;
 
+/* mm/oom_kill.c: the lc_oom thread reaps its victim's address space. */
+void lc_oom_reap_victim_mm(struct mm_struct *mm);
+
 #define oom_alloc_trace_if(cond, fmt, ...)				\
 	do {								\
 		if (oom_alloc_trace_enabled() && (cond))			\

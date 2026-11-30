@@ -622,6 +622,67 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * Reap an LC reserve OOM victim's address space from the lc_oom thread right
+ * after the kill, so its memory comes back without waiting for the victim to
+ * be scheduled (or for the OOM reaper's OOM_REAPER_DELAY). It unmaps the way
+ * the victim's own exit_mmap() does, so it frees at the same rate: one
+ * full-mm gather over the whole address space (tlb_gather_mmu_fullmm(): x86
+ * still flushes every CPU that ran the mm before freeing a page), a gather
+ * that starts small (below), no voluntary yields (as the boosted victim). The victim is killed and this
+ * thread holds mmap_lock for writing, so the victim's exit_mmap() waits and
+ * then frees only what is skipped here: page tables, hugetlb, PFN and shared
+ * file mappings (as __oom_reap_task_mm() skips them). Waits for the lock: a
+ * victim holding it drops it when its syscall ends. Out of line for the
+ * killpath trace.
+ */
+noinline void lc_oom_reap_victim_mm(struct mm_struct *mm)
+{
+	unsigned int max = READ_ONCE(sysctl_lc_victim_gather_batches);
+	struct vm_area_struct *vma;
+	struct mmu_gather tlb;
+	VMA_ITERATOR(vmi, mm, 0);
+
+	mmap_write_lock(mm);
+	/*
+	 * Serializes against exit_mmap(), as in oom_reap_task_mm(). Leave
+	 * MMF_OOM_SKIP to exit_mmap() (as process_mrelease() does): the reap
+	 * skips mappings, so it does not prove the memory is back.
+	 */
+	if (test_bit(MMF_OOM_SKIP, &mm->flags))
+		goto out;
+	set_bit(MMF_UNSTABLE, &mm->flags);
+
+	tlb_gather_mmu_fullmm(&tlb, mm);
+	tlb.oom_teardown_noresched = 1;
+	if (!max || max > MAX_GATHER_BATCH_COUNT)
+		max = MAX_GATHER_BATCH_COUNT;
+	/*
+	 * Slow start (as exit_mmap() with vm.lc_victim_fastfree bit 1, but
+	 * always): first flush after one batch page, doubling per flush, so
+	 * the first pages come back in tens of us.
+	 */
+	tlb.batch_limit = 1;
+	tlb.batch_limit_max = max;
+
+	for_each_vma(vmi, vma) {
+		struct mmu_notifier_range range;
+
+		if (vma->vm_flags & (VM_HUGETLB | VM_PFNMAP))
+			continue;
+		if (!vma_is_anonymous(vma) && (vma->vm_flags & VM_SHARED))
+			continue;
+		mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, mm,
+					vma->vm_start, vma->vm_end);
+		mmu_notifier_invalidate_range_start(&range);
+		unmap_page_range(&tlb, vma, range.start, range.end, NULL);
+		mmu_notifier_invalidate_range_end(&range);
+	}
+	tlb_finish_mmu(&tlb);
+out:
+	mmap_write_unlock(mm);
+}
+
 #define MAX_OOM_REAP_RETRIES 10
 static void oom_reap_task(struct task_struct *tsk)
 {
@@ -772,6 +833,10 @@ static int __init oom_init(void)
 subsys_initcall(oom_init)
 #else
 static inline void queue_oom_reaper(struct task_struct *tsk)
+{
+}
+
+void lc_oom_reap_victim_mm(struct mm_struct *mm)
 {
 }
 #endif /* CONFIG_MMU */

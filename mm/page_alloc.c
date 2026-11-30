@@ -3508,6 +3508,9 @@ static void free_folios_to_buddy(struct folio_batch *folios)
 		exp_zone_unlock(locked_zone, flags);
 }
 
+/* The LC reserve's lc_oom thread (below); it reaps its victims' memory. */
+static struct task_struct *lc_oom_thread;
+
 void free_unref_folios(struct folio_batch *folios)
 {
 	unsigned long __maybe_unused UP_flags;
@@ -3539,9 +3542,15 @@ void free_unref_folios(struct folio_batch *folios)
 	}
 	folios->nr = j;
 
+	/*
+	 * An OOM victim's pages, freed by the victim or by lc_oom reaping it,
+	 * go straight to the buddy allocator so they count toward the
+	 * watermarks (and the LC reserve) at once.
+	 */
 	if (unlikely(READ_ONCE(sysctl_lc_victim_fastfree) &
 		     LC_VICTIM_FASTFREE_BYPASS_PCP) &&
-	    folios->nr && tsk_is_oom_victim(current)) {
+	    folios->nr && (tsk_is_oom_victim(current) ||
+			   current == READ_ONCE(lc_oom_thread))) {
 		free_folios_to_buddy(folios);
 		/* Callers (folios_put_refs) rely on the batch coming back empty. */
 		folio_batch_reinit(folios);
@@ -5733,7 +5742,7 @@ static void lc_oom_mmdrop_async(struct mm_struct *mm)
 	queue_work(system_unbound_wq, &lc_oom_mmdrop_work);
 }
 
-static void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
+static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 				 unsigned int order,
 				 const struct alloc_context *ac)
 {
@@ -5803,6 +5812,21 @@ static void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 	lc_oom_inflight_mm = oc.inflight_mm;
 	lc_oom_state = oc.inflight_mm ? LC_OOM_WAITING : LC_OOM_PENDING;
 	spin_unlock_irqrestore(&lc_oom_state_lock, flags);
+
+	/*
+	 * Free the victim's memory from here (user space keeps this thread on
+	 * the BE CPUs; on a NUMA host, one on the memory's node), before the
+	 * boost: the victim then reaches exit_mmap()
+	 * after the reap holds mmap_lock and waits for it. The reference taken
+	 * for lc_oom_inflight_mm keeps the mm: only this thread drops it, on
+	 * its next kill. WAITING still ends when the victim's exit_mmap() sets
+	 * MMF_OOM_SKIP.
+	 */
+	if (oc.inflight_mm) {
+		lc_oom_reap_victim_mm(oc.inflight_mm);
+		oom_alloc_trace_if(true, "event=lc_reserve_oom_reap_done pid=%d tgid=%d\n",
+				   current->pid, current->tgid);
+	}
 
 	/*
 	 * Boost last: a victim on this CPU then outranks this thread, which
