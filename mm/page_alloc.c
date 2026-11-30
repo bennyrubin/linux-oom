@@ -5612,6 +5612,17 @@ retry:
 	    check_retry_zonelist(zonelist_iter_cookie))
 		goto restart;
 
+	/*
+	 * Before OOM, exhaust the highatomic reserve. Upstream does this at
+	 * the end of should_reclaim_retry(), which this slowpath does not run
+	 * (62de667e0): without it, pageblocks that high-order non-blocking
+	 * allocations reserve are only ever handed back by a direct reclaim
+	 * that made progress, so the reserve grows to its cap (~1% of the
+	 * zone) and allocations OOM while its free pages sit unused.
+	 */
+	if (unreserve_highatomic_pageblock(ac, true))
+		goto retry;
+
 	/* Reclaim has failed us, start killing things */
 	oom_alloc_trace_lc("event=slowpath_before_oom pid=%d tgid=%d order=%u gfp=%x loops=%d progress=%lu\n",
 			   current->pid, current->tgid, order,
