@@ -512,14 +512,70 @@ EXPORT_SYMBOL(folio_add_lru);
  * @vma: VMA in which the folio is mapped.
  *
  * If the VMA is mlocked, @folio is added to the unevictable list.
- * Otherwise, it is treated the same way as folio_add_lru().
+ * Otherwise, it is treated the same way as folio_add_lru(), unless
+ * vm.lc_anon_skip_lru leaves it off the LRU (below).
  */
+
+/*
+ * vm.lc_anon_skip_lru (default 0: off; 1: on).
+ *
+ * What it does: while no swap is configured (total_swap_pages == 0), a new
+ * order-0 anonymous folio of a VMA that is neither mlocked nor VM_DROPPABLE
+ * is not added to the LRU at its first fault. That covers every first fault
+ * of a private anonymous page: do_anonymous_page(), the copy of
+ * wp_page_copy(), do_cow_fault(), fork's copy of a pinned page and the
+ * userfaultfd copy. Large folios, file folios, folios faulted while swap is
+ * on, and folios a FOLL_LONGTERM pin would have to migrate first (CMA,
+ * ZONE_MOVABLE: !folio_is_longterm_pinnable(); the pin isolates them from
+ * the LRU, and would retry forever on one that is not there) take the LRU as
+ * before.
+ *
+ * Why: with no swap, reclaim never scans the anonymous LRU lists, so for
+ * these folios the LRU only costs. Freeing an LRU folio takes its lruvec's
+ * lru_lock (__page_cache_release()), and all of one process's (one memory
+ * cgroup's) folios share one lruvec per node: when several threads free one
+ * victim in parallel (lc_oom and its reap helpers) they serialise on that
+ * lock. Measured: on zg02 one process's free stops at about 2.7x one
+ * thread's rate with the LRU, and scales like separate cgroups without it;
+ * on er01, 8 threads reaping one 15 GB victim free 121 GiB/s with the LRU,
+ * 150 GiB/s without it. A folio off the LRU also skips the per-CPU LRU-add
+ * batch at fault time.
+ *
+ * What it costs: the folio never has PG_lru, and stays off the LRU for its
+ * whole life, so everything that finds or isolates folios through the LRU
+ * passes it by:
+ *  - MADV_FREE does not mark it lazy-free (its pages are kept, not dropped
+ *    under pressure), and MADV_COLD / MADV_PAGEOUT do nothing to it;
+ *  - compaction, migration (NUMA balancing, memory offlining, CMA) and
+ *    khugepaged collapse cannot move it, which can leave memory fragmented
+ *    for later high-order allocations;
+ *  - memory-failure recovery needs PG_lru: an action-required machine check
+ *    on such a page kills the process instead of recovering, and soft
+ *    offlining fails;
+ *  - idle page tracking, DAMON's physical-address mode and MGLRU's aging and
+ *    working-set accounting do not see it; the memory cgroup's and the
+ *    node's active/inactive anon counts leave it out (its RSS and the
+ *    memcg's anon charge still count it);
+ *  - swap enabled later never reaches it: only folios faulted after swapon
+ *    go to the LRU.
+ * Turn it on only on a machine without swap whose anonymous memory need not
+ * be migrated, compacted or tracked, where freeing large processes quickly
+ * matters (an LC reserve node with reap helpers). Turning it off affects
+ * only folios faulted afterwards.
+ */
+int sysctl_lc_anon_skip_lru;
+
 void folio_add_lru_vma(struct folio *folio, struct vm_area_struct *vma)
 {
 	VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
 
 	if (unlikely((vma->vm_flags & (VM_LOCKED | VM_SPECIAL)) == VM_LOCKED))
 		mlock_new_folio(folio);
+	else if (READ_ONCE(sysctl_lc_anon_skip_lru) && !total_swap_pages &&
+		 !(vma->vm_flags & (VM_LOCKED | VM_DROPPABLE)) &&
+		 folio_test_anon(folio) && !folio_test_large(folio) &&
+		 folio_is_longterm_pinnable(folio))
+		return;
 	else
 		folio_add_lru(folio);
 }

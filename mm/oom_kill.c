@@ -31,6 +31,7 @@
 #include <linux/syscalls.h>
 #include <linux/timex.h>
 #include <linux/jiffies.h>
+#include <linux/delay.h>
 #include <linux/cpuset.h>
 #include <linux/export.h>
 #include <linux/notifier.h>
@@ -622,6 +623,108 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * Reap an LC reserve OOM victim's address space from the lc_oom thread right
+ * after the kill, so its memory comes back without waiting for the victim to
+ * be scheduled (or for the OOM reaper's OOM_REAPER_DELAY). It unmaps the way
+ * the victim's own exit_mmap() does, so it frees at the same rate: one gather
+ * over the whole address space, a gather that starts small (below), no
+ * voluntary yields (as the boosted victim). On x86 that gather is a full-mm
+ * one, as exit_mmap()'s: the victim's threads may still run, but x86's
+ * tlb_flush() flushes every CPU that ran the mm before a page is freed, and
+ * the A/D bits a full-mm clear can lose do not matter for pages being freed.
+ * Elsewhere a full-mm gather may skip that flush (arm64 does when no page
+ * table is freed), so it is a ranged gather there.
+ *
+ * The victim is killed and this thread holds mmap_lock for writing, so the
+ * victim's exit_mmap() waits and then frees only what is skipped here: page
+ * tables, hugetlb, PFN and shared file mappings (as __oom_reap_task_mm()
+ * skips them), and any range whose mmu notifier would block (non-blocking
+ * invalidation, as the OOM reaper). The lock is tried first; if a victim
+ * thread holds it (it drops it when its syscall ends) the victim is boosted
+ * at once (@args->oc), so a holder starved on a busy CPU can run, and the
+ * lock is tried again for up to LC_REAP_LOCK_WAIT_MS. If it is still held
+ * (for instance by another task reading the victim's memory while it
+ * allocates) the reap is skipped and the victim's exit_mmap() or the OOM
+ * reaper frees the memory. Out of line for the killpath trace.
+ */
+#define LC_REAP_LOCK_WAIT_MS	10
+noinline void lc_oom_reap_victim_mm(struct mm_struct *mm,
+				    struct lc_reap_args *args)
+{
+	unsigned int max = READ_ONCE(sysctl_lc_victim_gather_batches);
+	struct vm_area_struct *vma;
+	struct mmu_gather tlb;
+	VMA_ITERATOR(vmi, mm, 0);
+
+	if (!mmap_write_trylock(mm)) {
+		unsigned long deadline = jiffies +
+			msecs_to_jiffies(LC_REAP_LOCK_WAIT_MS);
+
+		if (args->oc)
+			oom_boost_deferred_victim(args->oc);
+		while (!mmap_write_trylock(mm)) {
+			if (time_after(jiffies, deadline)) {
+				args->lock_skipped = true;
+				return;
+			}
+			usleep_range(50, 100);
+		}
+	}
+	/*
+	 * Serializes against exit_mmap(), as in oom_reap_task_mm(). Leave
+	 * MMF_OOM_SKIP to exit_mmap() (as process_mrelease() does): the reap
+	 * skips mappings, so it does not prove the memory is back.
+	 */
+	if (test_bit(MMF_OOM_SKIP, &mm->flags))
+		goto out;
+	set_bit(MMF_UNSTABLE, &mm->flags);
+
+	if (IS_ENABLED(CONFIG_X86))
+		tlb_gather_mmu_fullmm(&tlb, mm);
+	else
+		tlb_gather_mmu(&tlb, mm);
+	tlb.oom_teardown_noresched = 1;
+	if (!max || max > MAX_GATHER_BATCH_COUNT)
+		max = MAX_GATHER_BATCH_COUNT;
+	/*
+	 * Slow start (as exit_mmap() with vm.lc_victim_fastfree bit 1, but
+	 * always): first flush after one batch page, doubling per flush, so
+	 * the first pages come back in tens of us.
+	 */
+	tlb.batch_limit = 1;
+	tlb.batch_limit_max = max;
+
+	/*
+	 * vm.lc_reap_helpers set and helper CPUs configured: the same reap in
+	 * chunks, which helpers join while the LC free list is low.
+	 */
+	if (lc_reap_begin(mm, &tlb, args)) {
+		args->helpers = lc_reap_chunks(&tlb, mm);
+		goto finish;
+	}
+
+	for_each_vma(vmi, vma) {
+		struct mmu_notifier_range range;
+
+		if (vma->vm_flags & (VM_HUGETLB | VM_PFNMAP))
+			continue;
+		if (!vma_is_anonymous(vma) && (vma->vm_flags & VM_SHARED))
+			continue;
+		mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, mm,
+					vma->vm_start, vma->vm_end);
+		if (mmu_notifier_invalidate_range_start_nonblock(&range))
+			continue;	/* left to exit_mmap() */
+		unmap_page_range(&tlb, vma, range.start, range.end, NULL);
+		mmu_notifier_invalidate_range_end(&range);
+	}
+finish:
+	args->bytes = tlb.removed_bytes;
+	tlb_finish_mmu(&tlb);
+out:
+	mmap_write_unlock(mm);
+}
+
 #define MAX_OOM_REAP_RETRIES 10
 static void oom_reap_task(struct task_struct *tsk)
 {
@@ -772,6 +875,10 @@ static int __init oom_init(void)
 subsys_initcall(oom_init)
 #else
 static inline void queue_oom_reaper(struct task_struct *tsk)
+{
+}
+
+void lc_oom_reap_victim_mm(struct mm_struct *mm, struct lc_reap_args *args)
 {
 }
 #endif /* CONFIG_MMU */

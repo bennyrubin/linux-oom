@@ -3508,6 +3508,9 @@ static void free_folios_to_buddy(struct folio_batch *folios)
 		exp_zone_unlock(locked_zone, flags);
 }
 
+/* The LC reserve's lc_oom thread (below); it reaps its victims' memory. */
+static struct task_struct *lc_oom_thread;
+
 void free_unref_folios(struct folio_batch *folios)
 {
 	unsigned long __maybe_unused UP_flags;
@@ -3539,9 +3542,15 @@ void free_unref_folios(struct folio_batch *folios)
 	}
 	folios->nr = j;
 
+	/*
+	 * An OOM victim's pages, freed by the victim or by lc_oom reaping it,
+	 * go straight to the buddy allocator so they count toward the
+	 * watermarks (and the LC reserve) at once.
+	 */
 	if (unlikely(READ_ONCE(sysctl_lc_victim_fastfree) &
 		     LC_VICTIM_FASTFREE_BYPASS_PCP) &&
-	    folios->nr && tsk_is_oom_victim(current)) {
+	    folios->nr && (tsk_is_oom_victim(current) ||
+			   current == READ_ONCE(lc_oom_thread))) {
 		free_folios_to_buddy(folios);
 		/* Callers (folios_put_refs) rely on the batch coming back empty. */
 		folio_batch_reinit(folios);
@@ -5603,6 +5612,17 @@ retry:
 	    check_retry_zonelist(zonelist_iter_cookie))
 		goto restart;
 
+	/*
+	 * Before OOM, exhaust the highatomic reserve. Upstream does this at
+	 * the end of should_reclaim_retry(), which this slowpath does not run
+	 * (62de667e0): without it, pageblocks that high-order non-blocking
+	 * allocations reserve are only ever handed back by a direct reclaim
+	 * that made progress, so the reserve grows to its cap (~1% of the
+	 * zone) and allocations OOM while its free pages sit unused.
+	 */
+	if (unreserve_highatomic_pageblock(ac, true))
+		goto retry;
+
 	/* Reclaim has failed us, start killing things */
 	oom_alloc_trace_lc("event=slowpath_before_oom pid=%d tgid=%d order=%u gfp=%x loops=%d progress=%lu\n",
 			   current->pid, current->tgid, order,
@@ -5700,6 +5720,26 @@ static __always_inline bool lc_allocation_in_reserve(struct page *page, gfp_t gf
 		zone->lowmem_reserve[ac->highest_zoneidx];
 }
 
+atomic_long_t lc_high_order_alloc_fails = ATOMIC_LONG_INIT(0);
+
+/*
+ * The LC free list's level: free pages of @zone an LC allocation can still
+ * take before WMARK_MIN, counted as lc_allocation_in_reserve() counts them
+ * (the zone is in the LC reserve while this is at most lc_reserve_pages).
+ * Negative below WMARK_MIN. The lc_oom reap reads it to add helpers.
+ */
+long lc_reserve_free_level(struct zone *zone, gfp_t gfp_mask,
+			   enum zone_type highest_zoneidx)
+{
+	unsigned int alloc_flags = gfp_to_alloc_flags_cma(gfp_mask,
+							  ALLOC_WMARK_MIN);
+	long free_pages = zone_page_state(zone, NR_FREE_PAGES);
+
+	free_pages -= __zone_watermark_unusable_free(zone, 0, alloc_flags);
+	return free_pages - (long)READ_ONCE(zone->_watermark[WMARK_MIN]) -
+		(long)zone->lowmem_reserve[highest_zoneidx];
+}
+
 static bool lc_oom_safe(gfp_t gfp_mask, unsigned int order)
 {
 	return in_task() && current->mm &&
@@ -5733,7 +5773,7 @@ static void lc_oom_mmdrop_async(struct mm_struct *mm)
 	queue_work(system_unbound_wq, &lc_oom_mmdrop_work);
 }
 
-static void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
+static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 				 unsigned int order,
 				 const struct alloc_context *ac)
 {
@@ -5803,6 +5843,29 @@ static void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 	lc_oom_inflight_mm = oc.inflight_mm;
 	lc_oom_state = oc.inflight_mm ? LC_OOM_WAITING : LC_OOM_PENDING;
 	spin_unlock_irqrestore(&lc_oom_state_lock, flags);
+
+	/*
+	 * Free the victim's memory from here (user space keeps this thread on
+	 * the BE CPUs; on a NUMA host, one on the memory's node), before the
+	 * boost: the victim then reaches exit_mmap()
+	 * after the reap holds mmap_lock and waits for it. The reference taken
+	 * for lc_oom_inflight_mm keeps the mm: only this thread drops it, on
+	 * its next kill. WAITING still ends when the victim's exit_mmap() sets
+	 * MMF_OOM_SKIP.
+	 */
+	if (oc.inflight_mm) {
+		struct lc_reap_args reap = {
+			.zone = page_zone(page),
+			.gfp_mask = gfp_mask,
+			.highest_zoneidx = ac->highest_zoneidx,
+			.oc = &oc,
+		};
+
+		lc_oom_reap_victim_mm(oc.inflight_mm, &reap);
+		oom_alloc_trace_if(true, "event=lc_reserve_oom_reap_done pid=%d tgid=%d helpers=%u bytes=%lu lock_skipped=%d\n",
+				   current->pid, current->tgid, reap.helpers,
+				   reap.bytes, reap.lock_skipped);
+	}
 
 	/*
 	 * Boost last: a victim on this CPU then outranks this thread, which
@@ -6242,6 +6305,12 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
 	/* Count the initial miss even if a slowpath retry eventually succeeds. */
 	if (lc_alloc)
 		count_vm_event(LC_RESERVE_EXHAUSTED);
+	/*
+	 * An LC's huge page (order 9 THP fault) that the free lists cannot give
+	 * falls back to 4 KiB pages: the lc_oom reap adds helpers on these.
+	 */
+	if (order && in_task() && current->mm && oom_alloc_current_lc())
+		atomic_long_inc(&lc_high_order_alloc_fails);
 	oom_alloc_trace_lc("event=alloc_fast_fail pid=%d tgid=%d order=%u gfp=%x flags=%x\n",
 			   current->pid, current->tgid, order,
 			   (__force unsigned int)alloc_gfp, alloc_flags);
@@ -7755,6 +7824,7 @@ static const struct ctl_table page_alloc_sysctl_table[] = {
 	{ .procname = "lc_exp_batch", .data = &exp_batch, .maxlen = sizeof(int), .mode = 0644, .proc_handler = exp_sysctl, .extra1 = SYSCTL_ZERO, .extra2 = &exp_batch_max },
 	{ .procname = "lc_exp_batch_adaptive", .data = &sysctl_lc_exp_batch_adaptive, .maxlen = sizeof(int), .mode = 0644, .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = &lc_exp_batch_adaptive_max },
 	{ .procname = "lc_exp_batch_flags", .data = &sysctl_lc_exp_batch_flags, .maxlen = sizeof(int), .mode = 0644, .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = &lc_exp_batch_flags_max },
+	{ .procname = "lc_anon_skip_lru", .data = &sysctl_lc_anon_skip_lru, .maxlen = sizeof(int), .mode = 0644, .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = SYSCTL_ONE },
 	{ .procname = "lc_victim_fastfree", .data = &sysctl_lc_victim_fastfree, .maxlen = sizeof(int), .mode = 0644, .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = &lc_victim_fastfree_max },
 	{ .procname = "lc_victim_bail", .data = &sysctl_lc_victim_bail, .maxlen = sizeof(int), .mode = 0644, .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = &lc_victim_bail_max },
 	{ .procname = "lc_victim_gather_batches", .data = &sysctl_lc_victim_gather_batches, .maxlen = sizeof(int), .mode = 0644, .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = &lc_victim_gather_batches_max },

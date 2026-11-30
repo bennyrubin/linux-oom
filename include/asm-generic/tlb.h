@@ -356,6 +356,12 @@ struct mmu_gather {
 	unsigned int		oom_teardown_decayed : 1;
 
 	/*
+	 * lc_oom's gather in a reap that may add helpers: every flush calls
+	 * lc_reap_tick() (mm/lc_reap_helpers.c), which reads the LC free list.
+	 */
+	unsigned int		lc_reap_tick : 1;
+
+	/*
 	 * we have performed an operation which
 	 * requires a complete flush of the tlb
 	 */
@@ -396,6 +402,8 @@ struct mmu_gather {
 	unsigned int		batch_limit;
 	unsigned int		batch_limit_max;
 	unsigned int		batch_used;
+	/* Bytes of pages added to this gather (unmapped), for the LC reap trace. */
+	unsigned long		removed_bytes;
 
 #ifndef CONFIG_MMU_GATHER_NO_GATHER
 	struct mmu_gather_batch *active;
