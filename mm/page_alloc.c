@@ -5709,6 +5709,26 @@ static __always_inline bool lc_allocation_in_reserve(struct page *page, gfp_t gf
 		zone->lowmem_reserve[ac->highest_zoneidx];
 }
 
+atomic_long_t lc_high_order_alloc_fails = ATOMIC_LONG_INIT(0);
+
+/*
+ * The LC free list's level: free pages of @zone an LC allocation can still
+ * take before WMARK_MIN, counted as lc_allocation_in_reserve() counts them
+ * (the zone is in the LC reserve while this is at most lc_reserve_pages).
+ * Negative below WMARK_MIN. The lc_oom reap reads it to add helpers.
+ */
+long lc_reserve_free_level(struct zone *zone, gfp_t gfp_mask,
+			   enum zone_type highest_zoneidx)
+{
+	unsigned int alloc_flags = gfp_to_alloc_flags_cma(gfp_mask,
+							  ALLOC_WMARK_MIN);
+	long free_pages = zone_page_state(zone, NR_FREE_PAGES);
+
+	free_pages -= __zone_watermark_unusable_free(zone, 0, alloc_flags);
+	return free_pages - (long)READ_ONCE(zone->_watermark[WMARK_MIN]) -
+		(long)zone->lowmem_reserve[highest_zoneidx];
+}
+
 static bool lc_oom_safe(gfp_t gfp_mask, unsigned int order)
 {
 	return in_task() && current->mm &&
@@ -5823,9 +5843,16 @@ static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 	 * MMF_OOM_SKIP.
 	 */
 	if (oc.inflight_mm) {
-		lc_oom_reap_victim_mm(oc.inflight_mm);
-		oom_alloc_trace_if(true, "event=lc_reserve_oom_reap_done pid=%d tgid=%d\n",
-				   current->pid, current->tgid);
+		struct lc_reap_args reap = {
+			.zone = page_zone(page),
+			.gfp_mask = gfp_mask,
+			.highest_zoneidx = ac->highest_zoneidx,
+		};
+
+		lc_oom_reap_victim_mm(oc.inflight_mm, &reap);
+		oom_alloc_trace_if(true, "event=lc_reserve_oom_reap_done pid=%d tgid=%d helpers=%u bytes=%lu\n",
+				   current->pid, current->tgid, reap.helpers,
+				   reap.bytes);
 	}
 
 	/*
@@ -6266,6 +6293,12 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
 	/* Count the initial miss even if a slowpath retry eventually succeeds. */
 	if (lc_alloc)
 		count_vm_event(LC_RESERVE_EXHAUSTED);
+	/*
+	 * An LC's huge page (order 9 THP fault) that the free lists cannot give
+	 * falls back to 4 KiB pages: the lc_oom reap adds helpers on these.
+	 */
+	if (order && in_task() && current->mm && oom_alloc_current_lc())
+		atomic_long_inc(&lc_high_order_alloc_fails);
 	oom_alloc_trace_lc("event=alloc_fast_fail pid=%d tgid=%d order=%u gfp=%x flags=%x\n",
 			   current->pid, current->tgid, order,
 			   (__force unsigned int)alloc_gfp, alloc_flags);

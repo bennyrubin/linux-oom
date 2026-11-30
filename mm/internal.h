@@ -75,8 +75,32 @@ extern int sysctl_lc_victim_gather_batches;
 #define LC_OOM_KILL_DEFER_MEMCG_EVENT	2
 extern int sysctl_lc_oom_kill_defer;
 
-/* mm/oom_kill.c: the lc_oom thread reaps its victim's address space. */
-void lc_oom_reap_victim_mm(struct mm_struct *mm);
+/*
+ * mm/oom_kill.c: the lc_oom thread reaps its victim's address space. In:
+ * the LC allocation whose zone's free list level decides whether helpers
+ * join (mm/lc_reap_helpers.c). Out: what the reap did, for its trace.
+ */
+struct lc_reap_args {
+	struct zone *zone;
+	gfp_t gfp_mask;
+	enum zone_type highest_zoneidx;
+	unsigned int helpers;		/* out: helpers that took a chunk */
+	unsigned long bytes;		/* out: bytes lc_oom itself unmapped */
+};
+void lc_oom_reap_victim_mm(struct mm_struct *mm, struct lc_reap_args *args);
+
+/* mm/page_alloc.c: LC tasks' order>0 allocations that failed the fast path. */
+extern atomic_long_t lc_high_order_alloc_fails;
+/* mm/page_alloc.c: pages of @zone an LC allocation can take above WMARK_MIN. */
+long lc_reserve_free_level(struct zone *zone, gfp_t gfp_mask,
+			   enum zone_type highest_zoneidx);
+
+/* mm/lc_reap_helpers.c: helper threads that unmap chunks of lc_oom's reap. */
+struct mmu_gather;
+bool lc_reap_begin(struct mm_struct *mm, struct mmu_gather *tlb,
+		   const struct lc_reap_args *args);
+unsigned int lc_reap_chunks(struct mmu_gather *tlb, struct mm_struct *mm);
+void lc_reap_tick(struct mmu_gather *tlb);
 
 #define oom_alloc_trace_if(cond, fmt, ...)				\
 	do {								\

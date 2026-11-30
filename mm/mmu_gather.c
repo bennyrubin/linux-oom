@@ -208,6 +208,7 @@ static bool __tlb_remove_folio_pages_size(struct mmu_gather *tlb,
 	VM_WARN_ON_ONCE(page_folio(page) != page_folio(page + nr_pages - 1));
 #endif
 
+	tlb->removed_bytes += (unsigned long)nr_pages * page_size;
 	batch = tlb->active;
 	/*
 	 * Add the page and check if we are full. If so
@@ -440,6 +441,8 @@ void tlb_flush_mmu(struct mmu_gather *tlb)
 	oom_alloc_trace_if(tlb->oom_teardown_expedited,
 			   "event=victim_tlb_flush_mmu_done pid=%d tgid=%d\n",
 			   current->pid, current->tgid);
+	if (unlikely(tlb->lc_reap_tick))
+		lc_reap_tick(tlb);
 }
 
 static void __tlb_gather_mmu(struct mmu_gather *tlb, struct mm_struct *mm,
@@ -450,6 +453,8 @@ static void __tlb_gather_mmu(struct mmu_gather *tlb, struct mm_struct *mm,
 	tlb->oom_teardown_expedited = false;
 	tlb->oom_teardown_noresched = false;
 	tlb->oom_teardown_decayed = false;
+	tlb->lc_reap_tick = false;
+	tlb->removed_bytes = 0;
 
 #ifndef CONFIG_MMU_GATHER_NO_GATHER
 	tlb->need_flush_all = 0;

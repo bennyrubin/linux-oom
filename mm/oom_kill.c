@@ -636,7 +636,8 @@ out_unlock:
  * victim holding it drops it when its syscall ends. Out of line for the
  * killpath trace.
  */
-noinline void lc_oom_reap_victim_mm(struct mm_struct *mm)
+noinline void lc_oom_reap_victim_mm(struct mm_struct *mm,
+				    struct lc_reap_args *args)
 {
 	unsigned int max = READ_ONCE(sysctl_lc_victim_gather_batches);
 	struct vm_area_struct *vma;
@@ -665,6 +666,15 @@ noinline void lc_oom_reap_victim_mm(struct mm_struct *mm)
 	tlb.batch_limit = 1;
 	tlb.batch_limit_max = max;
 
+	/*
+	 * vm.lc_reap_helpers set and helper CPUs configured: the same reap in
+	 * chunks, which helpers join while the LC free list is low.
+	 */
+	if (lc_reap_begin(mm, &tlb, args)) {
+		args->helpers = lc_reap_chunks(&tlb, mm);
+		goto finish;
+	}
+
 	for_each_vma(vmi, vma) {
 		struct mmu_notifier_range range;
 
@@ -678,6 +688,8 @@ noinline void lc_oom_reap_victim_mm(struct mm_struct *mm)
 		unmap_page_range(&tlb, vma, range.start, range.end, NULL);
 		mmu_notifier_invalidate_range_end(&range);
 	}
+finish:
+	args->bytes = tlb.removed_bytes;
 	tlb_finish_mmu(&tlb);
 out:
 	mmap_write_unlock(mm);
@@ -836,7 +848,7 @@ static inline void queue_oom_reaper(struct task_struct *tsk)
 {
 }
 
-void lc_oom_reap_victim_mm(struct mm_struct *mm)
+void lc_oom_reap_victim_mm(struct mm_struct *mm, struct lc_reap_args *args)
 {
 }
 #endif /* CONFIG_MMU */
