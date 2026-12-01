@@ -64,6 +64,8 @@ enum vm_event_item { PGPGIN, PGPGOUT, PSWPIN, PSWPOUT,
 		LC_RESERVE_HIT,
 		/* Once per eligible LC allocation: initial miss or final failure. */
 		LC_RESERVE_EXHAUSTED,
+		/* LC allocations that waited for the pages of a kill in flight. */
+		LC_RESERVE_WAIT,
 		LC_HIGHORDER_HIT,
 		LC_HIGHORDER_FALLBACK,
 		LC_OOM_TRIGGER,

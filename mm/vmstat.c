@@ -1342,6 +1342,7 @@ const char * const vmstat_text[] = {
 	"lc_alloc_fast",
 	"lc_reserve_hit",
 	"lc_reserve_exhausted",
+	"lc_reserve_wait",
 	"lc_highorder_hit",
 	"lc_highorder_fallback",
 	"lc_oom_trigger",
