@@ -5763,6 +5763,14 @@ static void lc_oom_mmdrop_fn(struct work_struct *work)
 	struct llist_node *n = llist_del_all(&lc_oom_drop_list);
 	struct mm_struct *mm, *tmp;
 
+	/*
+	 * lc_oom_kill_in_flight() reads lc_oom_inflight_mm and the mm's flags
+	 * under rcu_read_lock() only. Every mm on this list was unpublished
+	 * under lc_oom_state_lock before it was queued: after a grace period
+	 * no fault still holds a pointer to it.
+	 */
+	if (n)
+		synchronize_rcu();
 	llist_for_each_entry_safe(mm, tmp, n, lc_oom_drop_node)
 		mmdrop(mm);
 }
@@ -5792,6 +5800,13 @@ static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 	oom_alloc_trace_if(true, "event=lc_reserve_oom_enter pid=%d tgid=%d\n",
 			   current->pid, current->tgid);
 
+	/*
+	 * The decision is made here, under lc_oom_state_lock, whatever the
+	 * fault saw: its check of the state is lockless (lc_oom_kill_in_flight())
+	 * and only saves it the lock when a kill is in flight. The state and the
+	 * victim's mm change only under this lock; WRITE_ONCE() is for those
+	 * lockless readers.
+	 */
 	spin_lock_irqsave(&lc_oom_state_lock, flags);
 	if (lc_oom_state == LC_OOM_TRIGGERING) {
 		spin_unlock_irqrestore(&lc_oom_state_lock, flags);
@@ -5806,9 +5821,9 @@ static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 	}
 	if (lc_oom_state == LC_OOM_WAITING) {
 		old_mm = lc_oom_inflight_mm;
-		lc_oom_inflight_mm = NULL;
+		WRITE_ONCE(lc_oom_inflight_mm, NULL);
 	}
-	lc_oom_state = LC_OOM_TRIGGERING;
+	WRITE_ONCE(lc_oom_state, LC_OOM_TRIGGERING);
 	spin_unlock_irqrestore(&lc_oom_state_lock, flags);
 
 	if (old_mm)
@@ -5840,8 +5855,9 @@ static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 	mutex_unlock(&oom_lock);
 
 	spin_lock_irqsave(&lc_oom_state_lock, flags);
-	lc_oom_inflight_mm = oc.inflight_mm;
-	lc_oom_state = oc.inflight_mm ? LC_OOM_WAITING : LC_OOM_PENDING;
+	/* The mm before the state: a lockless reader of WAITING finds its mm. */
+	WRITE_ONCE(lc_oom_inflight_mm, oc.inflight_mm);
+	WRITE_ONCE(lc_oom_state, oc.inflight_mm ? LC_OOM_WAITING : LC_OOM_PENDING);
 	spin_unlock_irqrestore(&lc_oom_state_lock, flags);
 
 	/*
@@ -5907,6 +5923,41 @@ static unsigned int lc_oom_req_order;
 static struct alloc_context lc_oom_req_ac;
 static nodemask_t lc_oom_req_nodemask;
 
+/*
+ * Is a kill running, or its victim not torn down yet? Lockless, for the LC's
+ * fault: while free memory stays inside the LC reserve every LC allocation
+ * comes through lc_oom_fault_request(), on every LC CPU at once, and nearly
+ * all of them find a kill in flight. Taking lc_oom_state_lock for that answer
+ * made them queue on one spinlock (2-3 us per allocation with twenty LC
+ * threads above the freeing rate, 2026-12-01).
+ *
+ * The answer is a hint. "In flight" read a moment late drops a request the
+ * locked check would have dropped a moment earlier, and the next allocation
+ * in the reserve asks again; "not in flight" sends the caller to the locked
+ * check below, and the thread decides under the lock again
+ * (lc_reserve_maybe_oom()). The victim's mm is read under rcu_read_lock():
+ * lc_oom_mmdrop_fn() waits for a grace period before it drops it.
+ */
+static bool lc_oom_kill_in_flight(void)
+{
+	struct mm_struct *mm;
+	bool busy;
+
+	switch (READ_ONCE(lc_oom_state)) {
+	case LC_OOM_TRIGGERING:
+		return true;
+	case LC_OOM_WAITING:
+		rcu_read_lock();
+		mm = READ_ONCE(lc_oom_inflight_mm);
+		/* NULL: the thread just took the victim back for its next kill. */
+		busy = !mm || !test_bit(MMF_OOM_SKIP, &mm->flags);
+		rcu_read_unlock();
+		return busy;
+	default:
+		return false;
+	}
+}
+
 static void lc_oom_fault_request(struct page *page, gfp_t gfp_mask,
 				 unsigned int order,
 				 const struct alloc_context *ac)
@@ -5916,9 +5967,11 @@ static void lc_oom_fault_request(struct page *page, gfp_t gfp_mask,
 	bool busy;
 
 	if (!lc_oom_safe(gfp_mask, order) || !task) {
+		if (READ_ONCE(lc_oom_state) != LC_OOM_IDLE)
+			return;
 		spin_lock_irqsave(&lc_oom_state_lock, flags);
 		if (lc_oom_state == LC_OOM_IDLE)
-			lc_oom_state = LC_OOM_PENDING;
+			WRITE_ONCE(lc_oom_state, LC_OOM_PENDING);
 		spin_unlock_irqrestore(&lc_oom_state_lock, flags);
 		return;
 	}
@@ -5932,6 +5985,13 @@ static void lc_oom_fault_request(struct page *page, gfp_t gfp_mask,
 	    exp_run_reclaim(page_zone(page)))
 		return;
 
+	/* A kill in flight: nothing to ask for, and no lock taken to find out. */
+	if (lc_oom_kill_in_flight()) {
+		count_vm_event(LC_OOM_COALESCED);
+		return;
+	}
+
+	/* No kill seen: file the request under the lock, where the state is exact. */
 	spin_lock_irqsave(&lc_oom_state_lock, flags);
 	busy = lc_oom_state == LC_OOM_TRIGGERING ||
 	       (lc_oom_state == LC_OOM_WAITING &&
