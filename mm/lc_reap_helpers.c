@@ -19,9 +19,10 @@
  * PMD aligned: no two threads share a page table and no chunk splits a huge
  * PMD. lc_oom zaps its chunks into its own gather (slow start, no yields,
  * as before); at each of its gather flushes and chunk ends (lc_reap_tick())
- * once its slow start is over, it reads the LC free list and wakes one more
- * helper if the level is below the threshold and no higher than at its
- * previous such tick (the list is not recovering), but only once the one
+ * it reads the LC free list and wakes one more helper if the level is below
+ * the threshold and no higher than at its previous tick (the list is not
+ * recovering; during its slow start: below half the threshold and lower
+ * than at the previous tick), but only once the one
  * woken before took its first chunk, and then only on a pair of ticks after
  * it took it. Or (2 MiB LC faults: after a kill free memory is scattered
  * 4 KiB pages, the LC's order-9 allocations fail and fall back to 4 KiB, and
@@ -310,12 +311,15 @@ static void lc_reap_wake_next(struct lc_reap *st, long level, long prev,
  * lc_reap_begin(), @tlb its gather: add a helper if chunks are left, the
  * helper woken before has taken its first chunk, and either rule holds.
  *
- * Level: judging a full-speed freer, the LC free list is below the
- * threshold and not recovering. Judged ticks are those after the slow start
- * (the batch limit has reached its maximum: the kill comes at the reserve
- * band's edge, so the first ticks read low whatever the demand); a wake
- * needs two judged ticks, the second no higher than the first, both after
- * the last woken helper joined.
+ * Level: the LC free list is below the threshold and not recovering. Once
+ * the slow start is over (the batch limit has reached its maximum) that
+ * judges a full-speed freer: a wake needs two ticks, the second no higher
+ * than the first, both after the last woken helper joined. During the slow
+ * start the kill has just come at the reserve band's edge and the first
+ * ticks read low whatever the demand, so the rule is stricter: the level
+ * under half the threshold and lower than at the previous tick. (Until
+ * 2026-12-01 slow-start ticks were not judged at all; an LC allocating above
+ * one freer's rate then emptied the list in the 3 ms before a helper came.)
  *
  * Fallback: LC order>0 allocations failed since the previous tick, and the
  * settle time has passed since the reap began (first helper) or since the
@@ -336,14 +340,23 @@ void lc_reap_tick(struct mmu_gather *tlb)
 	fails = atomic_long_read(&lc_high_order_alloc_fails);
 	fallbacks = fails - st->prev_fails;
 	st->prev_fails = fails;
-	if (tlb->batch_limit >= tlb->batch_limit_max) {
-		level = lc_reserve_free_level(st->zone, st->gfp_mask,
-					      st->highest_zoneidx);
-		st->prev_level = level;
-		st->prev_valid = true;
+	level = lc_reserve_free_level(st->zone, st->gfp_mask,
+				      st->highest_zoneidx);
+	st->prev_level = level;
+	st->prev_valid = true;
+	if (tlb->batch_limit >= tlb->batch_limit_max)
 		level_wake = had_prev && level < st->threshold_pages &&
 			     level <= prev;
-	}
+	else
+		/*
+		 * Slow start: lc_oom's flushes are still small, so it frees
+		 * well under its full rate, and a first tick reads low
+		 * whatever the demand. Add a helper only on clear evidence
+		 * that it is being outrun: the list more than half gone below
+		 * the threshold and still falling since the previous tick.
+		 */
+		level_wake = had_prev && level < st->threshold_pages / 2 &&
+			     level < prev;
 	if (level_wake) {
 		lc_reap_wake_next(st, level, prev, "level", fallbacks);
 		return;
@@ -354,9 +367,6 @@ void lc_reap_tick(struct mmu_gather *tlb)
 	settled_from = st->woken ? READ_ONCE(st->last_join_ns) : st->start_ns;
 	if (ktime_get_ns() - settled_from < st->settle_ns)
 		return;
-	if (tlb->batch_limit < tlb->batch_limit_max)	/* level not read above */
-		level = lc_reserve_free_level(st->zone, st->gfp_mask,
-					      st->highest_zoneidx);
 	lc_reap_wake_next(st, level, prev, "fallback", fallbacks);
 }
 

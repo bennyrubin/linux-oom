@@ -296,6 +296,13 @@ enum lc_oom_state {
 static DEFINE_SPINLOCK(lc_oom_state_lock);
 static enum lc_oom_state lc_oom_state;
 static struct mm_struct *lc_oom_inflight_mm;
+static bool lc_oom_kill_in_flight(void);
+
+/*
+ * How long an LC allocation that finds the reserve empty waits for the pages
+ * of a kill in flight before it takes the ordinary OOM path.
+ */
+#define LC_RESERVE_WAIT_NS	(2 * NSEC_PER_MSEC)
 
 /* movable_zone is the "real" zone pages in ZONE_MOVABLE are taken from */
 int movable_zone;
@@ -5358,6 +5365,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	unsigned int cpuset_mems_cookie;
 	unsigned int zonelist_iter_cookie;
 	int reserve_flags;
+	u64 lc_wait_deadline = 0;
 
 	oom_alloc_trace_lc("event=slowpath_enter pid=%d tgid=%d order=%u gfp=%x\n",
 			   current->pid, current->tgid, order, (__force unsigned int)gfp_mask);
@@ -5622,6 +5630,31 @@ retry:
 	 */
 	if (unreserve_highatomic_pageblock(ac, true))
 		goto retry;
+
+	/*
+	 * An LC whose reserve ran dry while lc_oom's kill is in flight: the
+	 * victim's pages are on their way, tens of GiB per second, and another
+	 * kill would not bring them sooner. __alloc_pages_may_oom() would
+	 * either spin through out_of_memory() under oom_lock (which finds the
+	 * victim and returns) or, the lock taken, sleep a tick: with twenty LC
+	 * threads above the freeing rate every thread but one slept 1-2 ms for
+	 * a gap of a few hundred microseconds (2026-12-01). Look again
+	 * instead, for at most LC_RESERVE_WAIT_NS; after that, or when no kill
+	 * is in flight, the ordinary path below decides.
+	 */
+	if (lc_reserve && !costly_order && lc_oom_kill_in_flight()) {
+		u64 now = ktime_get_ns();
+
+		if (!lc_wait_deadline) {
+			lc_wait_deadline = now + LC_RESERVE_WAIT_NS;
+			count_vm_event(LC_RESERVE_WAIT);
+		}
+		if (now < lc_wait_deadline) {
+			cond_resched();
+			cpu_relax();
+			goto retry;
+		}
+	}
 
 	/* Reclaim has failed us, start killing things */
 	oom_alloc_trace_lc("event=slowpath_before_oom pid=%d tgid=%d order=%u gfp=%x loops=%d progress=%lu\n",
