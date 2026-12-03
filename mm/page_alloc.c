@@ -5789,29 +5789,61 @@ static bool lc_oom_safe(gfp_t gfp_mask, unsigned int order)
  * __mmdrop() (pgd, percpu counters, ...); an unbound worker (kept off
  * isolated CPUs) does it, so the kill decision that follows does not wait
  * for it.
+ *
+ * One mm can be queued more than once before the worker runs: a kill that
+ * finds its victim still dying parks the state machine on the same mm again
+ * (bpf_oom_victim_pending(), oom_evaluate_task()), with a new reference, and
+ * the next kill drops that one too. The queue therefore holds pointers, one
+ * per reference, and not a list node inside the mm: a node queued twice
+ * linked the list to itself and the worker dropped the mm until it was freed
+ * under it (oops in __mmdrop(), 2026-12-03).
  */
-static LLIST_HEAD(lc_oom_drop_list);
+#define LC_OOM_DROP_MAX	16
+static DEFINE_SPINLOCK(lc_oom_drop_lock);
+static struct mm_struct *lc_oom_drop_mm[LC_OOM_DROP_MAX];
+static unsigned int lc_oom_drop_nr;
 static void lc_oom_mmdrop_fn(struct work_struct *work)
 {
-	struct llist_node *n = llist_del_all(&lc_oom_drop_list);
-	struct mm_struct *mm, *tmp;
+	struct mm_struct *mm[LC_OOM_DROP_MAX];
+	unsigned int i, nr;
+	unsigned long flags;
 
+	spin_lock_irqsave(&lc_oom_drop_lock, flags);
+	nr = lc_oom_drop_nr;
+	memcpy(mm, lc_oom_drop_mm, nr * sizeof(mm[0]));
+	lc_oom_drop_nr = 0;
+	spin_unlock_irqrestore(&lc_oom_drop_lock, flags);
+	if (!nr)
+		return;
 	/*
 	 * lc_oom_kill_in_flight() reads lc_oom_inflight_mm and the mm's flags
-	 * under rcu_read_lock() only. Every mm on this list was unpublished
+	 * under rcu_read_lock() only. Every mm queued here was unpublished
 	 * under lc_oom_state_lock before it was queued: after a grace period
 	 * no fault still holds a pointer to it.
 	 */
-	if (n)
-		synchronize_rcu();
-	llist_for_each_entry_safe(mm, tmp, n, lc_oom_drop_node)
-		mmdrop(mm);
+	synchronize_rcu();
+	for (i = 0; i < nr; i++)
+		mmdrop(mm[i]);
 }
 static DECLARE_WORK(lc_oom_mmdrop_work, lc_oom_mmdrop_fn);
 static void lc_oom_mmdrop_async(struct mm_struct *mm)
 {
-	llist_add(&mm->lc_oom_drop_node, &lc_oom_drop_list);
-	queue_work(system_unbound_wq, &lc_oom_mmdrop_work);
+	unsigned long flags;
+	bool queued = false;
+
+	spin_lock_irqsave(&lc_oom_drop_lock, flags);
+	if (lc_oom_drop_nr < LC_OOM_DROP_MAX) {
+		lc_oom_drop_mm[lc_oom_drop_nr++] = mm;
+		queued = true;
+	}
+	spin_unlock_irqrestore(&lc_oom_drop_lock, flags);
+	if (queued) {
+		queue_work(system_unbound_wq, &lc_oom_mmdrop_work);
+		return;
+	}
+	/* The worker is LC_OOM_DROP_MAX kills behind: drop it from here. */
+	synchronize_rcu();
+	mmdrop(mm);
 }
 
 static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
