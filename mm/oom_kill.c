@@ -88,6 +88,55 @@ static void oom_control_track_mm(struct oom_control *oc, struct mm_struct *mm)
 
 	mmgrab(mm);
 	oc->inflight_mm = mm;
+	/*
+	 * The caller reaps this mm (lc_oom_reap_victim_mm()). Said here,
+	 * before the victim is killed, so that its exit finds it however soon
+	 * it runs: see lc_oom_reap_wait().
+	 */
+	WRITE_ONCE(mm->lc_reap_pending, true);
+}
+
+/*
+ * The reap of @mm holds mmap_lock, or will not happen: let the victim's exit
+ * go on. Only the lc_oom thread sets and clears lc_reap_pending.
+ */
+static void lc_oom_reap_settled(struct mm_struct *mm)
+{
+	if (!READ_ONCE(mm->lc_reap_pending))
+		return;
+	/* A full barrier before wake_up_var() looks for waiters. */
+	smp_store_mb(mm->lc_reap_pending, false);
+	wake_up_var(&mm->lc_reap_pending);
+}
+
+/*
+ * Called by a task about to take mmap_lock on its way out (exit_mm(),
+ * exit_mmap()). The lc_oom thread reaps its victim's memory under mmap_lock
+ * held for writing, with helpers on other CPUs, and it only tries that lock:
+ * a victim that wakes within microseconds of the kill (its CPU was not
+ * halted) used to get to exit_mmap() first, hold the lock for reading over
+ * its whole unmap, and free alone while the thread gave up after
+ * LC_REAP_LOCK_WAIT_MS. So the exit waits here until the thread has the lock
+ * (it then sleeps on the lock itself, as it did whenever the thread won) or
+ * has given the reap up. The wait is bounded: if the thread is kept off its
+ * CPU the victim frees its memory itself, as before.
+ */
+#define LC_REAP_VICTIM_WAIT_MS	10
+void lc_oom_reap_wait(struct mm_struct *mm)
+{
+	u64 t0;
+
+	if (likely(!READ_ONCE(mm->lc_reap_pending)))
+		return;
+
+	t0 = ktime_get_ns();
+	wait_var_event_timeout(&mm->lc_reap_pending,
+			       !READ_ONCE(mm->lc_reap_pending),
+			       msecs_to_jiffies(LC_REAP_VICTIM_WAIT_MS) + 1);
+	oom_alloc_trace_if(true, "event=victim_reap_wait pid=%d tgid=%d waited_us=%llu timed_out=%d\n",
+			   current->pid, current->tgid,
+			   (ktime_get_ns() - t0) / 1000,
+			   READ_ONCE(mm->lc_reap_pending));
 }
 
 #ifdef CONFIG_NUMA
@@ -649,12 +698,15 @@ out_unlock:
  * victim's exit_mmap() waits and then frees only what is skipped here: page
  * tables, hugetlb, PFN and shared file mappings (as __oom_reap_task_mm()
  * skips them), and any range whose mmu notifier would block (non-blocking
- * invalidation, as the OOM reaper). The lock is tried first; if a victim
+ * invalidation, as the OOM reaper). The victim's exit does not take the lock
+ * ahead of this thread: it waits in lc_oom_reap_wait() until the lock is held
+ * here. The lock is tried first; if a victim
  * thread holds it (it drops it when its syscall ends) the victim is boosted
  * at once (@args->oc), so a holder starved on a busy CPU can run, and the
  * lock is tried again for up to LC_REAP_LOCK_WAIT_MS. If it is still held
  * (for instance by another task reading the victim's memory while it
- * allocates) the reap is skipped and the victim's exit_mmap() or the OOM
+ * allocates, or by a victim that was already in exit_mmap() when this thread
+ * found it) the reap is skipped and the victim's exit_mmap() or the OOM
  * reaper frees the memory. Out of line for the killpath trace.
  */
 #define LC_REAP_LOCK_WAIT_MS	10
@@ -675,11 +727,14 @@ noinline void lc_oom_reap_victim_mm(struct mm_struct *mm,
 		while (!mmap_write_trylock(mm)) {
 			if (time_after(jiffies, deadline)) {
 				args->lock_skipped = true;
+				lc_oom_reap_settled(mm);
 				return;
 			}
 			usleep_range(50, 100);
 		}
 	}
+	/* The victim's exit now waits for this lock, not for the flag. */
+	lc_oom_reap_settled(mm);
 	/*
 	 * Serializes against exit_mmap(), as in oom_reap_task_mm(). Leave
 	 * MMF_OOM_SKIP to exit_mmap() (as process_mrelease() does): the reap
@@ -1219,11 +1274,12 @@ static void __oom_kill_process(struct oom_control *oc, struct task_struct *victi
 	 * in order to prevent the OOM victim from depleting the memory
 	 * reserves from the user space under its control.
 	 */
+	/* Before the signal: the victim's exit must find lc_reap_pending set. */
+	oom_control_track_mm(oc, mm);
 	do_send_sig_info(SIGKILL, SEND_SIG_PRIV, victim, PIDTYPE_TGID);
 	oom_alloc_trace_if(true, "event=victim_signalled pid=%d tgid=%d victim_tgid=%d\n",
 			   current->pid, current->tgid, victim->tgid);
 	mark_oom_victim(victim);
-	oom_control_track_mm(oc, mm);
 	task_unlock(victim);
 	defer_or_boost_oom_victim(oc, victim);
 

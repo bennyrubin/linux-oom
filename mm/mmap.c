@@ -1289,6 +1289,12 @@ void exit_mmap(struct mm_struct *mm)
 	/* mm's last user has gone, and its about to be pulled down */
 	mmu_notifier_release(mm);
 
+	/*
+	 * The lc_oom thread reaps this mm under mmap_lock held for writing.
+	 * Let it take the lock first: the read lock below is held for the
+	 * whole unmap, and the thread gives its reap up after 10 ms.
+	 */
+	lc_oom_reap_wait(mm);
 	mmap_read_lock(mm);
 	arch_exit_mmap(mm);
 

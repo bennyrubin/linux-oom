@@ -5960,8 +5960,8 @@ static noinline void lc_reserve_maybe_oom(struct zone *zone, gfp_t gfp_mask,
 	/*
 	 * Free the victim's memory from here (user space keeps this thread on
 	 * the BE CPUs; on a NUMA host, one on the memory's node), before the
-	 * boost: the victim then reaches exit_mmap()
-	 * after the reap holds mmap_lock and waits for it. The reference taken
+	 * boost. The victim's exit waits until the reap holds mmap_lock
+	 * (lc_oom_reap_wait()) and then for the lock. The reference taken
 	 * for lc_oom_inflight_mm keeps the mm: only this thread drops it, on
 	 * its next kill. WAITING still ends when the victim's exit_mmap() sets
 	 * MMF_OOM_SKIP.

@@ -554,6 +554,8 @@ static void exit_mm(void)
 	exit_mm_release(current, mm);
 	if (!mm)
 		return;
+	/* Not ahead of the lc_oom thread's reap: this lock would make it wait. */
+	lc_oom_reap_wait(mm);
 	mmap_read_lock(mm);
 	mmgrab_lazy_tlb(mm);
 	BUG_ON(mm != current->active_mm);
