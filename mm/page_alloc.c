@@ -297,6 +297,8 @@ static DEFINE_SPINLOCK(lc_oom_state_lock);
 static enum lc_oom_state lc_oom_state;
 static struct mm_struct *lc_oom_inflight_mm;
 static bool lc_oom_kill_in_flight(void);
+static bool lc_oom_be_request(gfp_t gfp_mask, unsigned int order,
+			      const struct alloc_context *ac);
 
 /*
  * How long an LC allocation that finds the reserve empty waits for the pages
@@ -4750,6 +4752,14 @@ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,
 	 * failures more gracefully we should just bail out here.
 	 */
 
+	/* With an LC reserve the kill is the lc_oom thread's (lc_oom_be_request()). */
+	if (lc_oom_be_request(gfp_mask, order, ac)) {
+		mutex_unlock(&oom_lock);
+		*did_some_progress = 1;
+		schedule_timeout_uninterruptible(1);
+		return NULL;
+	}
+
 	/* Exhausted what can be done so it's blame time */
 	oom_alloc_trace_lc("event=oom_call_start pid=%d tgid=%d order=%u gfp=%x\n",
 			   current->pid, current->tgid, order, (__force unsigned int)gfp_mask);
@@ -5846,9 +5856,11 @@ static void lc_oom_mmdrop_async(struct mm_struct *mm)
 	mmdrop(mm);
 }
 
-static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
+static u64 lc_oom_kill_start_ns;
+
+static noinline void lc_reserve_maybe_oom(struct zone *zone, gfp_t gfp_mask,
 				 unsigned int order,
-				 const struct alloc_context *ac)
+				 const struct alloc_context *ac, u64 req_ns)
 {
 	struct mm_struct *old_mm = NULL;
 	struct oom_control oc = {
@@ -5884,11 +5896,31 @@ static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 		count_vm_event(LC_OOM_COALESCED);
 		return;
 	}
+	/*
+	 * A request filed before the last kill began was answered by that
+	 * kill. It gets here when it was filed between this thread taking the
+	 * kick and publishing LC_OOM_TRIGGERING, which twenty LC CPUs asking
+	 * at once do in nearly every kill: the thread then makes a second
+	 * pass. That pass used to coalesce only while the victim was still
+	 * exiting; once the victim was gone (a reap that ended late, or this
+	 * thread kept off its CPU) it killed again, for memory that had
+	 * already come back. An allocation that still finds the reserve short
+	 * after that kill files a new request, which is newer than the kill.
+	 */
+	if (req_ns <= lc_oom_kill_start_ns) {
+		spin_unlock_irqrestore(&lc_oom_state_lock, flags);
+		count_vm_event(LC_OOM_COALESCED);
+		oom_alloc_trace_if(true, "event=lc_reserve_oom_stale pid=%d tgid=%d age_us=%llu\n",
+				   current->pid, current->tgid,
+				   (ktime_get_ns() - req_ns) / 1000);
+		return;
+	}
 	if (lc_oom_state == LC_OOM_WAITING) {
 		old_mm = lc_oom_inflight_mm;
 		WRITE_ONCE(lc_oom_inflight_mm, NULL);
 	}
 	WRITE_ONCE(lc_oom_state, LC_OOM_TRIGGERING);
+	lc_oom_kill_start_ns = ktime_get_ns();
 	spin_unlock_irqrestore(&lc_oom_state_lock, flags);
 
 	if (old_mm)
@@ -5936,7 +5968,7 @@ static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
 	 */
 	if (oc.inflight_mm) {
 		struct lc_reap_args reap = {
-			.zone = page_zone(page),
+			.zone = zone,
 			.gfp_mask = gfp_mask,
 			.highest_zoneidx = ac->highest_zoneidx,
 			.oc = &oc,
@@ -5982,7 +6014,8 @@ static noinline void lc_reserve_maybe_oom(struct page *page, gfp_t gfp_mask,
  */
 static struct task_struct *lc_oom_thread;
 static bool lc_oom_thread_kick;
-static struct page *lc_oom_req_page;
+static struct zone *lc_oom_req_zone;
+static u64 lc_oom_req_ns;
 static gfp_t lc_oom_req_gfp;
 static unsigned int lc_oom_req_order;
 static struct alloc_context lc_oom_req_ac;
@@ -6023,13 +6056,16 @@ static bool lc_oom_kill_in_flight(void)
 	}
 }
 
+static bool lc_oom_file_request(struct task_struct *task, struct zone *zone,
+				gfp_t gfp_mask, unsigned int order,
+				const struct alloc_context *ac);
+
 static void lc_oom_fault_request(struct page *page, gfp_t gfp_mask,
 				 unsigned int order,
 				 const struct alloc_context *ac)
 {
 	struct task_struct *task = READ_ONCE(lc_oom_thread);
 	unsigned long flags;
-	bool busy;
 
 	if (!lc_oom_safe(gfp_mask, order) || !task) {
 		if (READ_ONCE(lc_oom_state) != LC_OOM_IDLE)
@@ -6050,10 +6086,28 @@ static void lc_oom_fault_request(struct page *page, gfp_t gfp_mask,
 	    exp_run_reclaim(page_zone(page)))
 		return;
 
+	if (lc_oom_file_request(task, page_zone(page), gfp_mask, order, ac))
+		oom_alloc_trace_lc("event=lc_reserve_oom_wake pid=%d tgid=%d\n",
+				   current->pid, current->tgid);
+}
+
+/*
+ * File a kill request with the lc_oom thread and wake it, unless a kill is
+ * in flight. True if this call woke the thread. For the LC's fault, and for
+ * any other task whose allocation got as far as the OOM killer
+ * (lc_oom_be_request()).
+ */
+static bool lc_oom_file_request(struct task_struct *task, struct zone *zone,
+				gfp_t gfp_mask, unsigned int order,
+				const struct alloc_context *ac)
+{
+	unsigned long flags;
+	bool busy;
+
 	/* A kill in flight: nothing to ask for, and no lock taken to find out. */
 	if (lc_oom_kill_in_flight()) {
 		count_vm_event(LC_OOM_COALESCED);
-		return;
+		return false;
 	}
 
 	/* No kill seen: file the request under the lock, where the state is exact. */
@@ -6062,7 +6116,8 @@ static void lc_oom_fault_request(struct page *page, gfp_t gfp_mask,
 	       (lc_oom_state == LC_OOM_WAITING &&
 		!test_bit(MMF_OOM_SKIP, &lc_oom_inflight_mm->flags));
 	if (!busy) {
-		lc_oom_req_page = page;
+		lc_oom_req_zone = zone;
+		lc_oom_req_ns = ktime_get_ns();
 		lc_oom_req_gfp = gfp_mask;
 		lc_oom_req_order = order;
 		lc_oom_req_ac = *ac;
@@ -6074,10 +6129,8 @@ static void lc_oom_fault_request(struct page *page, gfp_t gfp_mask,
 	spin_unlock_irqrestore(&lc_oom_state_lock, flags);
 	if (busy) {
 		count_vm_event(LC_OOM_COALESCED);
-		return;
+		return false;
 	}
-	oom_alloc_trace_lc("event=lc_reserve_oom_wake pid=%d tgid=%d\n",
-			   current->pid, current->tgid);
 	/*
 	 * A request that gets here ends in one LC_OOM_TRIGGER or
 	 * LC_OOM_COALESCED (a kill already in flight): the
@@ -6086,10 +6139,46 @@ static void lc_oom_fault_request(struct page *page, gfp_t gfp_mask,
 	 * kick; with several threads, count the fault's requests and the
 	 * threads' outcomes in separate counters instead.
 	 */
-	if (!xchg(&lc_oom_thread_kick, true))
+	if (!xchg(&lc_oom_thread_kick, true)) {
 		wake_up_process(task);
-	else
-		count_vm_event(LC_OOM_COALESCED);
+		return true;
+	}
+	count_vm_event(LC_OOM_COALESCED);
+	return false;
+}
+
+/*
+ * A task that is not an LC and whose allocation has run out of everything
+ * else (__alloc_pages_may_oom()). With an LC reserve configured, what is
+ * still free belongs to the LCs, so this is the moment an LC would ask for
+ * a kill as well, and it must be the same kill: made by the lc_oom thread,
+ * which selects through the policy, frees the victim's memory itself and
+ * with its helpers, boosts the victim after that, and puts the kill in the
+ * state machine, where the LCs' requests coalesce with it. Run from the
+ * allocating task instead, the kill left the victim to free its memory
+ * alone (boosted at once, so it also kept lc_oom off a CPU they shared), and
+ * the LCs' own request was served afterwards as a second kill.
+ *
+ * True: the kill is lc_oom's, the caller sleeps a tick and looks again, as
+ * it does when another task holds oom_lock. False: the stock path, for
+ * what lc_oom cannot do for this caller (no reserve, a task that is dying
+ * and needs the memory reserves to exit, __GFP_NOFAIL's access to them).
+ */
+static bool lc_oom_be_request(gfp_t gfp_mask, unsigned int order,
+			      const struct alloc_context *ac)
+{
+	struct task_struct *task = READ_ONCE(lc_oom_thread);
+	struct zone *zone = zonelist_zone(ac->preferred_zoneref);
+
+	if (!task || !zone || !READ_ONCE(sysctl_lc_reserve_kbytes) ||
+	    !lc_oom_safe(gfp_mask, order) || (gfp_mask & __GFP_NOFAIL) ||
+	    (current->flags & PF_EXITING) || fatal_signal_pending(current) ||
+	    tsk_is_oom_victim(current))
+		return false;
+	if (lc_oom_file_request(task, zone, gfp_mask, order, ac))
+		oom_alloc_trace_if(true, "event=be_oom_handoff pid=%d tgid=%d comm=%s\n",
+				   current->pid, current->tgid, current->comm);
+	return true;
 }
 
 static int lc_oom_thread_fn(void *unused)
@@ -6098,8 +6187,9 @@ static int lc_oom_thread_fn(void *unused)
 	nodemask_t nodemask;
 	unsigned int order;
 	unsigned long flags;
-	struct page *page;
+	struct zone *zone;
 	gfp_t gfp;
+	u64 req_ns;
 
 	/*
 	 * PF_MEMALLOC, as kswapd sets it: this thread's allocations fall back
@@ -6118,7 +6208,8 @@ static int lc_oom_thread_fn(void *unused)
 		}
 		__set_current_state(TASK_RUNNING);
 		spin_lock_irqsave(&lc_oom_state_lock, flags);
-		page = lc_oom_req_page;
+		zone = lc_oom_req_zone;
+		req_ns = lc_oom_req_ns;
 		gfp = lc_oom_req_gfp;
 		order = lc_oom_req_order;
 		ac = lc_oom_req_ac;
@@ -6127,7 +6218,7 @@ static int lc_oom_thread_fn(void *unused)
 		/* The next request may rewrite lc_oom_req_nodemask. */
 		if (ac.nodemask)
 			ac.nodemask = &nodemask;
-		lc_reserve_maybe_oom(page, gfp, order, &ac);
+		lc_reserve_maybe_oom(zone, gfp, order, &ac, req_ns);
 	}
 	return 0;
 }

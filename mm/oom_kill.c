@@ -355,6 +355,15 @@ static int oom_evaluate_task(struct task_struct *task, void *arg)
 		if (test_bit(MMF_OOM_SKIP, &mm->flags))
 			goto next;
 		oom_control_track_mm(oc, mm);
+		/*
+		 * lc_oom found a victim it did not make (a memcg kill, or a
+		 * kill from before it existed): it frees that victim's memory
+		 * as its own, and boosts it after the reap as its own.
+		 */
+		if (oc->track_inflight && oc->defer_victim_boost && !oc->boosted) {
+			get_task_struct(task);
+			oc->boosted = task;
+		}
 		goto abort;
 	}
 
