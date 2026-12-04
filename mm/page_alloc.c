@@ -6109,6 +6109,23 @@ static bool lc_oom_file_request(struct task_struct *task, struct zone *zone,
 		count_vm_event(LC_OOM_COALESCED);
 		return false;
 	}
+	/*
+	 * A request is filed and the thread woken, but it has not run yet: the
+	 * state still says no kill, and without this check every LC allocation
+	 * in the reserve took lc_oom_state_lock to file the same request
+	 * again. That is some tens of microseconds when the thread is boosted
+	 * onto a CPU. When it has to wait for one (unboosted beside a busy LC:
+	 * 3-81 ms) twenty LC threads queued on the lock for all of it and
+	 * allocated at an eighth of their rate. The request on file is the
+	 * first one's, which is as good: the thread needs one request, and its
+	 * time only has to be later than the last kill (lc_reserve_maybe_oom()).
+	 * Read a moment early (the thread has just taken the kick), the next
+	 * allocation in the reserve asks again.
+	 */
+	if (READ_ONCE(lc_oom_thread_kick)) {
+		count_vm_event(LC_OOM_COALESCED);
+		return false;
+	}
 
 	/* No kill seen: file the request under the lock, where the state is exact. */
 	spin_lock_irqsave(&lc_oom_state_lock, flags);
