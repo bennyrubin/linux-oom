@@ -5960,8 +5960,8 @@ static noinline void lc_reserve_maybe_oom(struct zone *zone, gfp_t gfp_mask,
 	/*
 	 * Free the victim's memory from here (user space keeps this thread on
 	 * the BE CPUs; on a NUMA host, one on the memory's node), before the
-	 * boost: the victim then reaches exit_mmap()
-	 * after the reap holds mmap_lock and waits for it. The reference taken
+	 * boost. The victim's exit waits until the reap holds mmap_lock
+	 * (lc_oom_reap_wait()) and then for the lock. The reference taken
 	 * for lc_oom_inflight_mm keeps the mm: only this thread drops it, on
 	 * its next kill. WAITING still ends when the victim's exit_mmap() sets
 	 * MMF_OOM_SKIP.
@@ -6106,6 +6106,23 @@ static bool lc_oom_file_request(struct task_struct *task, struct zone *zone,
 
 	/* A kill in flight: nothing to ask for, and no lock taken to find out. */
 	if (lc_oom_kill_in_flight()) {
+		count_vm_event(LC_OOM_COALESCED);
+		return false;
+	}
+	/*
+	 * A request is filed and the thread woken, but it has not run yet: the
+	 * state still says no kill, and without this check every LC allocation
+	 * in the reserve took lc_oom_state_lock to file the same request
+	 * again. That is some tens of microseconds when the thread is boosted
+	 * onto a CPU. When it has to wait for one (unboosted beside a busy LC:
+	 * 3-81 ms) twenty LC threads queued on the lock for all of it and
+	 * allocated at an eighth of their rate. The request on file is the
+	 * first one's, which is as good: the thread needs one request, and its
+	 * time only has to be later than the last kill (lc_reserve_maybe_oom()).
+	 * Read a moment early (the thread has just taken the kick), the next
+	 * allocation in the reserve asks again.
+	 */
+	if (READ_ONCE(lc_oom_thread_kick)) {
 		count_vm_event(LC_OOM_COALESCED);
 		return false;
 	}

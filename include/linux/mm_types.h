@@ -1115,6 +1115,13 @@ struct mm_struct {
 		bool oom_teardown_expedited;
 		/* MEMCG_OOM_KILL not yet raised for this mm (lc_oom_kill_defer bit 1) */
 		bool oom_kill_event_pending;
+		/*
+		 * The lc_oom thread is about to reap this mm: set before the
+		 * victim is killed, cleared once the thread holds mmap_lock
+		 * (or gives the reap up). The victim's exit waits on it, see
+		 * lc_oom_reap_wait().
+		 */
+		bool lc_reap_pending;
 
 #ifdef CONFIG_AIO
 		spinlock_t			ioctx_lock;
